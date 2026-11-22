@@ -6,6 +6,7 @@ import unicodedata
 import tempfile
 from datetime import datetime
 from zoneinfo import ZoneInfo
+import httpx
 import anthropic
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, MessageHandler, filters, ContextTypes, CallbackQueryHandler
@@ -16,6 +17,19 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 DOCTOR_ID = 262491197
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
+
+# Моделі Claude — можна змінити у Variables на Railway без правки коду
+MODEL_MAIN = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+MODEL_FAST = os.environ.get("CLAUDE_MODEL_FAST", "claude-haiku-5-5")
+
+# Розпізнавання голосу: Groq (безкоштовно) або OpenAI Whisper
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+
+# Notion: нові ліди → база «🎯 Воронка продажів»
+NOTION_TOKEN = os.environ.get("NOTION_TOKEN")
+NOTION_LEADS_DB = os.environ.get("NOTION_LEADS_DB", "991095645e5b4f68ac138988354c7331")
+PATIENT_MEMORY_EVERY = 5   # оновлювати картку пацієнта кожні N його повідомлень
 
 flood_control = {}
 urgent_cooldown = {}
@@ -53,33 +67,41 @@ def init_db():
         chat_id INTEGER,
         business_id TEXT
     )""")
-    # Міграція: додати long_memory якщо не існує
-    try:
-        c.execute("ALTER TABLE patients ADD COLUMN long_memory TEXT DEFAULT ''")
-    except Exception:
-        pass
+    # Міграції для старих баз
+    for sql in (
+        "ALTER TABLE patients ADD COLUMN long_memory TEXT DEFAULT ''",
+        "ALTER TABLE patients ADD COLUMN msg_count INTEGER DEFAULT 0",
+        "ALTER TABLE patients ADD COLUMN notion_page TEXT DEFAULT ''",
+    ):
+        try:
+            c.execute(sql)
+        except Exception:
+            pass
     conn.commit()
     conn.close()
 
 def get_patient(chat_id):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("SELECT name, history, long_memory FROM patients WHERE chat_id=?", (chat_id,))
+    c.execute("SELECT name, history, long_memory, msg_count, notion_page FROM patients WHERE chat_id=?", (chat_id,))
     row = c.fetchone()
     conn.close()
     if row:
         return {
             "name": row[0],
             "history": json.loads(row[1]),
-            "long_memory": row[2] or ""
+            "long_memory": row[2] or "",
+            "msg_count": row[3] or 0,
+            "notion_page": row[4] or "",
         }
-    return {"name": "", "history": [], "long_memory": ""}
+    return {"name": "", "history": [], "long_memory": "", "msg_count": 0, "notion_page": ""}
 
 def save_patient(chat_id, data):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO patients (chat_id, name, history, long_memory) VALUES (?,?,?,?)",
-              (chat_id, data["name"], json.dumps(data["history"]), data.get("long_memory", "")))
+    c.execute("INSERT OR REPLACE INTO patients (chat_id, name, history, long_memory, msg_count, notion_page) VALUES (?,?,?,?,?,?)",
+              (chat_id, data["name"], json.dumps(data["history"], ensure_ascii=False), data.get("long_memory", ""),
+               data.get("msg_count", 0), data.get("notion_page", "")))
     conn.commit()
     conn.close()
 
@@ -334,32 +356,89 @@ async def get_contact_info(message):
 # 🎙️ ГОЛОСОВІ ПОВІДОМЛЕННЯ
 # ─────────────────────────────────────────────
 
-async def transcribe_voice(file_bytes: bytes, mime_type: str = "audio/ogg") -> str:
-    """Транскрибує голосове повідомлення через Claude."""
-    import base64
-    audio_b64 = base64.b64encode(file_bytes).decode()
-    response = await anthropic_client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=500,
-        messages=[{
-            "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": "Транскрибуй це аудіо повідомлення дослівно. Поверни тільки текст без коментарів."
-                },
-                {
-                    "type": "document",
-                    "source": {
-                        "type": "base64",
-                        "media_type": mime_type,
-                        "data": audio_b64
-                    }
-                }
-            ]
-        }]
-    )
-    return response.content[0].text.strip()
+async def transcribe_voice(file_bytes: bytes, filename: str = "voice.ogg") -> str:
+    """Розпізнає голос через Whisper (Claude API аудіо не приймає).
+    Пріоритет: GROQ_API_KEY (безкоштовно, швидко) → OPENAI_API_KEY."""
+    if GROQ_API_KEY:
+        url, key, model = "https://api.groq.com/openai/v1/audio/transcriptions", GROQ_API_KEY, "whisper-large-v3"
+    elif OPENAI_API_KEY:
+        url, key, model = "https://api.openai.com/v1/audio/transcriptions", OPENAI_API_KEY, "whisper-1"
+    else:
+        raise RuntimeError("не задано GROQ_API_KEY у Variables на Railway")
+    async with httpx.AsyncClient(timeout=60) as client:
+        r = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {key}"},
+            files={"file": (filename, file_bytes, "audio/ogg")},
+            data={"model": model, "response_format": "text"},
+        )
+        r.raise_for_status()
+        return r.text.strip()
+
+FALLBACK_MODEL = "claude-sonnet-4-6"
+
+async def claude_create(**kwargs):
+    """Виклик Claude; якщо нова модель недоступна для ключа — повтор на старій."""
+    try:
+        return await anthropic_client.messages.create(**kwargs)
+    except (anthropic.NotFoundError, anthropic.PermissionDeniedError, anthropic.BadRequestError) as e:
+        if kwargs.get("model") == FALLBACK_MODEL or "model" not in str(e).lower():
+            raise
+        print(f"model {kwargs.get('model')} unavailable, fallback: {e}")
+        return await anthropic_client.messages.create(**{**kwargs, "model": FALLBACK_MODEL})
+
+def claude_text(response) -> str:
+    return "".join(b.text for b in response.content if getattr(b, "type", "") == "text").strip()
+
+# ─────────────────────────────────────────────
+# 📒 NOTION — ліди у «🎯 Воронка продажів»
+# ─────────────────────────────────────────────
+
+NOTION_HEADERS = lambda: {
+    "Authorization": f"Bearer {NOTION_TOKEN}",
+    "Notion-Version": "2022-06-28",
+    "Content-Type": "application/json",
+}
+
+def _rt(text):
+    return {"rich_text": [{"type": "text", "text": {"content": (text or "")[:1900]}}]}
+
+async def notion_create_lead(name: str, contact: str, first_text: str) -> str:
+    """Створює лід у воронці. Повертає id сторінки або ''."""
+    if not NOTION_TOKEN:
+        return ""
+    props = {
+        "Лід": {"title": [{"type": "text", "text": {"content": (name or contact or "Пацієнт")[:200]}}]},
+        "Етап": {"select": {"name": "🆕 Лід"}},
+        "Джерело": {"select": {"name": "Telegram-бот"}},
+        "Telegram": _rt(contact),
+        "Перший контакт": {"date": {"start": datetime.now(KYIV_TZ).date().isoformat()}},
+        "Нотатки": _rt(f"Перше повідомлення: {first_text}"),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.post("https://api.notion.com/v1/pages", headers=NOTION_HEADERS(),
+                                  json={"parent": {"database_id": NOTION_LEADS_DB}, "properties": props})
+            r.raise_for_status()
+            return r.json().get("id", "")
+    except Exception as e:
+        print(f"notion_create_lead failed: {e}")
+        return ""
+
+async def notion_update_lead(page_id: str, name: str, notes: str):
+    """Оновлює ім'я і нотатки ліда (картка пацієнта від Claude) — без дублювання."""
+    if not (NOTION_TOKEN and page_id):
+        return
+    props = {"Нотатки": _rt(notes)}
+    if name:
+        props["Лід"] = {"title": [{"type": "text", "text": {"content": name[:200]}}]}
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.patch(f"https://api.notion.com/v1/pages/{page_id}", headers=NOTION_HEADERS(),
+                                   json={"properties": props})
+            r.raise_for_status()
+    except Exception as e:
+        print(f"notion_update_lead failed: {e}")
 
 # ─────────────────────────────────────────────
 # 📊 ЗВІТИ
@@ -447,11 +526,24 @@ async def notify_doctor(bot, chat_id, business_id, text):
         print(f"notify_doctor failed: {e}")
 
 async def send_to_patient(bot, chat_id, business_id, text, reply_markup=None):
-    return await bot.send_message(
-        chat_id=chat_id, text=text,
-        reply_markup=reply_markup if not business_id else None,
-        business_connection_id=business_id,
-    )
+    """Telegram обмежує 4096 символів — довгу відповідь ріжемо по абзацах."""
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > 3900:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    msg = None
+    for i, chunk in enumerate(chunks or [text]):
+        last = i == len(chunks) - 1
+        msg = await bot.send_message(
+            chat_id=chat_id, text=chunk.strip(),
+            reply_markup=reply_markup if (last and not business_id) else None,
+            business_connection_id=business_id,
+        )
+    return msg
 
 async def process_doctor_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
     """Лікар відповідає реплаєм на картку пацієнта — бот пересилає відповідь пацієнту."""
@@ -571,13 +663,13 @@ async def process_patient_message(update, context: ContextTypes.DEFAULT_TYPE, me
     patient["history"].append({"role": "user", "content": text})
 
     try:
-        response = await anthropic_client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=1000,
+        response = await claude_create(
+            model=MODEL_MAIN,
+            max_tokens=1500,
             system=system,
-            messages=_clean_history(patient["history"][-10:])
+            messages=_clean_history(patient["history"][-16:])
         )
-        reply = response.content[0].text
+        reply = claude_text(response)
     except Exception as e:
         await context.bot.send_message(chat_id=DOCTOR_ID, text=f"⚠️ Помилка Claude для чату {chat_id}: {e}")
         reply = "Дякуємо, повідомлення отримали. Андрій Ігорович перегляне і зв'яжеться з вами."
@@ -592,19 +684,38 @@ async def process_patient_message(update, context: ContextTypes.DEFAULT_TYPE, me
                 patient["name"] = words[i + 1].strip(",.!").capitalize()
                 break
 
-    if len(patient["history"]) % 10 == 0:
+    patient["msg_count"] = patient.get("msg_count", 0) + 1
+    is_new = patient["msg_count"] == 1
+
+    # Картка пацієнта: оновлюємо на 2-му повідомленні і далі кожні N (а не на кожному)
+    memory_updated = False
+    if patient["msg_count"] == 2 or patient["msg_count"] % PATIENT_MEMORY_EVERY == 0:
         try:
-            mem_response = await anthropic_client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=300,
+            mem_response = await claude_create(
+                model=MODEL_FAST,
+                max_tokens=400,
                 messages=[{
                     "role": "user",
-                    "content": f"З цього діалогу витягни ключові медичні факти про пацієнта (діагноз, операції, скарги, ім'я). Коротко, до 10 рядків:\n\n{json.dumps(patient['history'][-10:], ensure_ascii=False)}"
+                    "content": (
+                        "Попередня картка пацієнта:\n" + (patient.get("long_memory") or "—") +
+                        "\n\nОнови її з діалогу нижче. Тільки факти, які написав сам пацієнт: ім'я, вік, "
+                        "скарги і як давно, діагнози, попереднє лікування, знімки/аналізи, що цікавить "
+                        "(ціна, операція, запис), домовленості. Нічого не вигадуй. До 10 коротких рядків, без вступу.\n\n" +
+                        json.dumps(patient["history"][-16:], ensure_ascii=False)
+                    )
                 }]
             )
-            patient["long_memory"] = mem_response.content[0].text
-        except Exception:
-            pass
+            patient["long_memory"] = claude_text(mem_response) or patient.get("long_memory", "")
+            memory_updated = True
+        except Exception as e:
+            print(f"patient memory failed for {chat_id}: {e}")
+
+    # Notion: новий лід — створюємо; далі — оновлюємо нотатки картки
+    if NOTION_TOKEN:
+        if not patient.get("notion_page"):
+            patient["notion_page"] = await notion_create_lead(patient.get("name"), contact, text)
+        elif memory_updated and patient.get("long_memory"):
+            await notion_update_lead(patient["notion_page"], patient.get("name"), patient["long_memory"])
 
     save_patient(chat_id, patient)
 
@@ -711,6 +822,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await queue_patient_text(context, message, text)
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Фото і файли (PDF, знімки документом) від пацієнтів: одне підтвердження + пересилка лікарю."""
     message = update.message or update.business_message
     if not message or is_bot_chat(message, context.bot.id):
         return
@@ -738,7 +850,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if need_ack:
         photo_ack[chat_id] = _now()
         greeting = f"{name}, д" if name else "Д"
-        ack = f"{greeting}якуємо, знімки отримали. Андрій Ігорович перегляне і напише вам.\n\nЯкщо терміново — 0673283276"
+        ack = f"{greeting}якуємо, отримали. Андрій Ігорович перегляне і напише вам.\n\nЯкщо терміново — 0673283276"
         await send_to_patient(context.bot, chat_id, business_id, ack)
         add_history(chat_id, "user", "[надіслав фото/документи]" + (f" {message.caption}" if message.caption else ""))
         add_history(chat_id, "assistant", ack)
@@ -748,13 +860,16 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_relay(fwd.message_id, chat_id, business_id)
     except Exception:
         try:
-            cp = await context.bot.send_photo(chat_id=DOCTOR_ID, photo=message.photo[-1].file_id,
-                                              caption=f"📷 {name or 'Пацієнт'} ({contact})\n↩️ Реплай = відповідь пацієнту")
+            caption = f"{'📷' if message.photo else '📎'} {name or 'Пацієнт'} ({contact})\n↩️ Реплай = відповідь пацієнту"
+            if message.photo:
+                cp = await context.bot.send_photo(chat_id=DOCTOR_ID, photo=message.photo[-1].file_id, caption=caption)
+            else:
+                cp = await context.bot.send_document(chat_id=DOCTOR_ID, document=message.document.file_id, caption=caption)
             save_relay(cp.message_id, chat_id, business_id)
         except Exception:
             await notify_doctor(context.bot, chat_id, business_id, f"📷 {name or chat_id} ({contact}) надіслав фото")
     if first_of_group:
-        add_request(f"📷 Фото від {name or chat_id} ({contact})")
+        add_request(f"{'📷 Фото' if message.photo else '📎 Файл'} від {name or chat_id} ({contact})")
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -778,7 +893,7 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, handle_photo))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.run_polling(allowed_updates=["message", "business_message", "callback_query"])
 
