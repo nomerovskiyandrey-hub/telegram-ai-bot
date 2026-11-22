@@ -638,15 +638,32 @@ def is_owner_in_patient_chat(message):
     """Андрій сам пише пацієнту зі свого акаунта (Telegram Business)."""
     return (message.from_user and message.from_user.id == DOCTOR_ID and message.chat.id != DOCTOR_ID)
 
+def is_bot_chat(message, bot_id) -> bool:
+    """Повідомлення від бота або в чаті з ботом — ігноруємо повністю.
+    Ловимо: відправник-бот, наш власний бот, чат з юзернеймом на «bot»,
+    повідомлення «через бота» (inline), повідомлення від каналів без відправника."""
+    user = message.from_user
+    chat = message.chat
+    if user is None:
+        return message.chat.id != DOCTOR_ID
+    if user.is_bot or user.id == bot_id:
+        return True
+    if getattr(message, "via_bot", None):
+        return True
+    uname = (getattr(chat, "username", None) or "").lower()
+    if uname.endswith("bot"):
+        return True
+    return False
+
 # ─────────────────────────────────────────────
 # 📨 ХЕНДЛЕРИ
 # ─────────────────────────────────────────────
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message or update.business_message
-    if not message or not message.text or not message.from_user:
+    if not message or not message.text:
         return
-    if message.from_user.is_bot or message.from_user.id == context.bot.id:
+    if is_bot_chat(message, context.bot.id):
         return
 
     if is_owner_in_patient_chat(message):
@@ -662,7 +679,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message or update.business_message
-    if not message or not message.from_user:
+    if not message or is_bot_chat(message, context.bot.id):
         return
     voice = message.voice or message.audio
     if not voice:
@@ -695,7 +712,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message or update.business_message
-    if not message:
+    if not message or is_bot_chat(message, context.bot.id):
         return
     chat_id = message.chat.id
     if is_owner_in_patient_chat(message):
