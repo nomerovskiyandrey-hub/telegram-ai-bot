@@ -9,7 +9,9 @@ from zoneinfo import ZoneInfo
 import httpx
 import anthropic
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, MessageHandler, filters, ContextTypes, CallbackQueryHandler
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
+
+import reviews
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
@@ -887,6 +889,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(app):
     asyncio.create_task(schedule_reports(app))
+    asyncio.create_task(reviews.schedule_reviews(app))
 
 def main():
     init_db()
@@ -894,6 +897,12 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, handle_photo))
+    # Прохання про відгук (reviews.py): кнопки rv:* мають стояти перед загальним handle_callback
+    app.bot_data["add_history"] = add_history
+    app.add_handler(CommandHandler("vidguk", reviews.on_vidguk))
+    app.add_handler(CommandHandler("start", reviews.on_start))
+    app.add_handler(MessageHandler(filters.CONTACT, reviews.on_contact))
+    app.add_handler(CallbackQueryHandler(reviews.on_button, pattern=r"^rv:"))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.run_polling(allowed_updates=["message", "business_message", "callback_query"])
 
