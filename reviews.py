@@ -2,6 +2,7 @@
 
 Як це працює
 1. Щобудня о 10:00 бот читає базу «👤 Пацієнти» в Notion і знаходить тих, у кого минуло 30 днів після операції.
+   За 3 дні до цього нагадує подзвонити кожному і спитати, як справи.
 2. На кожного лікар отримує картку. Без його натискання пацієнту нічого не йде.
 3. Якщо пацієнт раніше відкрив чат із ботом (QR-код при виписці), бот надсилає прохання сам.
    Інакше картка дає готовий текст і кнопки Telegram та WhatsApp з уже вписаним повідомленням.
@@ -33,6 +34,7 @@ PATIENTS_DB = os.environ.get("NOTION_PATIENTS_DB", "ca1522b41d11434fb8415efbd158
 ENABLED = os.environ.get("REVIEW_REQUESTS", "on").lower() != "off"
 
 ASK_AFTER_DAYS = 30
+CALL_BEFORE_DAYS = 3      # нагадування подзвонити; якщо випало на вихідні, прийде в понеділок
 POSTPONE_DAYS = 14
 REPEAT_CARD_DAYS = 7      # картку без відповіді показуємо ще раз через тиждень
 MAX_CARDS_PER_DAY = 5
@@ -190,9 +192,34 @@ def should_show(card, today):
     return not next_on or today.isoformat() >= next_on
 
 
+def call_due(cards, today):
+    """Кому подзвонити перед проханням. Дзвонимо всім, а не лише задоволеним."""
+    return [c for c in cards
+            if ASK_AFTER_DAYS - CALL_BEFORE_DAYS <= (today - c["op"]).days < ASK_AFTER_DAYS
+            and c["status"] in READY | STALE and should_show(c, today) and not call_reminded(c["id"])]
+
+
+def call_reminded(page_id):
+    return bool(_read("SELECT 1 FROM review_meta WHERE key=?", (f"call:{page_id}",)))
+
+
 def label(card):
     num = f"№{card['num']}" if card["num"] else "Картка"
     return f"{num} {card['name']}".strip()
+
+
+# ── Нагадування подзвонити ───────────────────────────────────────────────
+
+def build_call(card, today):
+    ask_on = card["op"] + timedelta(days=ASK_AFTER_DAYS)
+    key = phone_key(card["phone"])
+    text = (f"📞 {label(card)}, {'+380' + key if key else 'телефону в картці немає'}\n"
+            f"Подзвоніть і спитайте, як почувається: з {ask_on:%d.%m} можна просити про відгук.")
+    if card["status"] in STALE:
+        text += f"\n\nУ картці ще статус «{card['status']}». Якщо операція була, поставте «✅ Контроль», інакше прохання не прийде."
+    return text, InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Подзвонили, скарг немає", callback_data=f"rv:called:{card['id']}")],
+        [InlineKeyboardButton("⏸ Є скарга: через 14 днів", callback_data=f"rv:later:{card['id']}")]])
 
 
 # ── Картка лікарю ────────────────────────────────────────────────────────
@@ -201,6 +228,8 @@ def build_card(card, today, prefill=True):
     days = (today - card["op"]).days
     pid = card["id"]
     head = f"⭐ <b>{html.escape(label(card))}</b>\n{days}-й день після операції. Просимо про відгук?"
+    if not call_reminded(pid):
+        head += "\nСпершу подзвоніть і спитайте, як почувається."
     later = [InlineKeyboardButton("⏸ Є скарга: через 14 днів", callback_data=f"rv:later:{pid}")]
     no = [InlineKeyboardButton("✋ Пацієнт відмовився", callback_data=f"rv:no:{pid}")]
     if linked_chat(card["phone"]):
@@ -231,7 +260,12 @@ async def send_card(bot, card, today):
 
 async def run_daily(bot, today):
     """Картки на сьогодні; по понеділках ще й список карток, які треба дописати."""
-    due, fix, _ = sort_cards(await fetch_cards(), today)
+    cards = await fetch_cards()
+    for c in call_due(cards, today):
+        text, kb = build_call(c, today)
+        await bot.send_message(chat_id=DOCTOR_ID, text=text, reply_markup=kb)
+        _write("INSERT OR REPLACE INTO review_meta VALUES (?,?)", (f"call:{c['id']}", today.isoformat()))
+    due, fix, _ = sort_cards(cards, today)
     shown = [c for c in due if should_show(c, today)][:MAX_CARDS_PER_DAY]
     for c in shown:
         await send_card(bot, c, today)
@@ -296,6 +330,9 @@ async def on_button(update, context):
         return
     who = label(card)
 
+    if action == "called":
+        await query.edit_message_text(f"✅ {who}: подзвонили, скарг немає")
+        return
     if action == "later":
         until = today + timedelta(days=POSTPONE_DAYS)
         set_state(pid, "later", until.isoformat())
