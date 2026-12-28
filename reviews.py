@@ -11,6 +11,10 @@
 Правила Google: просимо всіх, а не лише задоволених; нічого не пропонуємо за відгук.
 Тому скарга чи ускладнення лише відкладає прохання на 14 днів, а не скасовує його.
 
+Хто отримує картки
+Асистент, щойно відкриє посилання ?start=asystent (іншу людину лікар підтверджує кнопкою); до того сам лікар.
+Про скаргу, яку позначив асистент, лікар дізнається одразу. Повернути картки собі: /vidguk sobi.
+
 Вимкнути повністю: змінна REVIEW_REQUESTS=off на Railway.
 """
 import asyncio
@@ -23,11 +27,13 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 DOCTOR_ID = 262491197
+# Telegram ID асистента задано на Railway: репозиторій публічний, тому в коді його немає
+APPROVED_ASSISTANT_ID = int(os.environ.get("ASSISTANT_ID") or 0)
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
 NOTION_TOKEN = os.environ.get("NOTION_TOKEN")
 PATIENTS_DB = os.environ.get("NOTION_PATIENTS_DB", "ca1522b41d11434fb8415efbd158c326")
@@ -39,6 +45,7 @@ POSTPONE_DAYS = 14
 REPEAT_CARD_DAYS = 7      # картку без відповіді показуємо ще раз через тиждень
 MAX_CARDS_PER_DAY = 5
 RUN_HOUR = 10
+ASSISTANT_PAYLOAD = "asystent"
 START_PAYLOAD = "pislya"  # t.me/<бот>?start=pislya — посилання під QR-кодом при виписці
 
 # Формат Google «write a review»: одразу відкриває форму відгуку на профілі лікаря
@@ -51,6 +58,12 @@ REVIEW_TEXT = (
     f"{REVIEW_URL}\n\n"
     "Якщо Вас щось турбує, напишіть або зателефонуйте мені: 067 328 32 76."
 )
+
+# Той самий текст, коли надсилає асистент зі свого телефону
+ASSISTANT_TEXT = (REVIEW_TEXT
+                  .replace("Це Андрій Ігорович Номеровський. Дякую, що довірили мені своє лікування.",
+                           "Я асистент лікаря Андрія Ігоровича Номеровського. Дякуємо, що довірили нам своє лікування.")
+                  .replace("напишіть або зателефонуйте мені: 067", "зателефонуйте лікарю: 067"))
 
 ASKED, REFUSED = "🙏 Попросили", "✋ Відмова"
 READY = {"✅ Контроль", "🎯 Завершено"}
@@ -100,6 +113,40 @@ def linked_chat(phone):
     key = phone_key(phone)
     row = _read("SELECT chat_id FROM review_links WHERE phone=?", (key,)) if key else None
     return row[0] if row else None
+
+
+# ── Хто отримує картки ───────────────────────────────────────────────────
+
+def assistant_id():
+    row = _read("SELECT value FROM review_meta WHERE key='assistant'")
+    return int(row[0]) if row and row[0] else None
+
+
+def set_assistant(chat_id):
+    _write("INSERT OR REPLACE INTO review_meta VALUES ('assistant', ?)", (str(chat_id or ""),))
+
+
+def is_assistant(chat_id):
+    return chat_id is not None and chat_id == assistant_id()
+
+
+def recipient():
+    return assistant_id() or DOCTOR_ID
+
+
+def text_for(chat_id):
+    return REVIEW_TEXT if chat_id == DOCTOR_ID else ASSISTANT_TEXT
+
+
+async def deliver(bot, text, **kw):
+    """Асистенту, а якщо він заблокував бота — лікарю, щоб нічого не загубилося."""
+    to = recipient()
+    try:
+        await bot.send_message(chat_id=to, text=text, **kw)
+    except Forbidden:
+        if to == DOCTOR_ID:
+            raise
+        await bot.send_message(chat_id=DOCTOR_ID, text="⚠️ Асистент недоступний у Telegram, картка для Вас:\n\n" + text, **kw)
 
 
 # ── Notion ───────────────────────────────────────────────────────────────
@@ -237,9 +284,10 @@ def build_card(card, today, prefill=True):
         rows = [[InlineKeyboardButton("✅ Надіслати", callback_data=f"rv:send:{pid}")], later, no]
     else:
         phone = "380" + phone_key(card["phone"])
-        q = f"?text={quote(REVIEW_TEXT)}" if prefill else ""
+        message = text_for(recipient())
+        q = f"?text={quote(message)}" if prefill else ""
         text = (head + f"\n\n📞 +{phone}\nНатисніть на текст, щоб скопіювати його для Viber:\n\n"
-                f"<code>{html.escape(REVIEW_TEXT)}</code>")
+                f"<code>{html.escape(message)}</code>")
         rows = [[InlineKeyboardButton("Telegram", url=f"https://t.me/+{phone}{q}"),
                  InlineKeyboardButton("WhatsApp", url=f"https://wa.me/{phone}{q}")],
                 [InlineKeyboardButton("✅ Я надіслав", callback_data=f"rv:done:{pid}")], later, no]
@@ -250,8 +298,7 @@ async def send_card(bot, card, today):
     for prefill in (True, False):          # якщо Telegram не прийме довге посилання, шлемо кнопки без тексту
         text, kb = build_card(card, today, prefill)
         try:
-            await bot.send_message(chat_id=DOCTOR_ID, text=text, reply_markup=kb, parse_mode="HTML",
-                                   disable_web_page_preview=True)
+            await deliver(bot, text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
             return
         except BadRequest:
             if not prefill:
@@ -263,7 +310,7 @@ async def run_daily(bot, today):
     cards = await fetch_cards()
     for c in call_due(cards, today):
         text, kb = build_call(c, today)
-        await bot.send_message(chat_id=DOCTOR_ID, text=text, reply_markup=kb)
+        await deliver(bot, text, reply_markup=kb)
         _write("INSERT OR REPLACE INTO review_meta VALUES (?,?)", (f"call:{c['id']}", today.isoformat()))
     due, fix, _ = sort_cards(cards, today)
     shown = [c for c in due if should_show(c, today)][:MAX_CARDS_PER_DAY]
@@ -271,7 +318,7 @@ async def run_daily(bot, today):
         await send_card(bot, c, today)
         set_state(c["id"], "shown", (today + timedelta(days=REPEAT_CARD_DAYS)).isoformat())
     if fix and today.weekday() == 0:
-        await bot.send_message(chat_id=DOCTOR_ID, text=fix_text(fix))
+        await deliver(bot, fix_text(fix))
     return len(shown)
 
 
@@ -314,7 +361,8 @@ def error_text(e):
 
 async def on_button(update, context):
     query = update.callback_query
-    if query.from_user.id != DOCTOR_ID:
+    who_pressed = query.from_user.id
+    if who_pressed != DOCTOR_ID and not is_assistant(who_pressed):
         await query.answer()
         return
     await query.answer()
@@ -326,7 +374,7 @@ async def on_button(update, context):
     try:
         card = await fetch_card(pid)
     except Exception as e:
-        await context.bot.send_message(chat_id=DOCTOR_ID, text=error_text(e))
+        await context.bot.send_message(chat_id=who_pressed, text=error_text(e))
         return
     who = label(card)
 
@@ -337,6 +385,10 @@ async def on_button(update, context):
         until = today + timedelta(days=POSTPONE_DAYS)
         set_state(pid, "later", until.isoformat())
         await query.edit_message_text(f"⏸ {who}: нагадаю {until:%d.%m}")
+        if who_pressed != DOCTOR_ID:
+            await context.bot.send_message(chat_id=DOCTOR_ID,
+                                           text=f"⚠️ {who}, {card['phone'] or 'без телефону'}: асистент позначив скаргу. "
+                                                f"Прохання про відгук відкладено до {until:%d.%m}.")
         return
     if ASKED in card["reviews"]:                      # уже попросив асистент
         set_state(pid, "asked")
@@ -346,12 +398,12 @@ async def on_button(update, context):
     if action == "send":
         chat_id = linked_chat(card["phone"])
         if not chat_id:
-            await context.bot.send_message(chat_id=DOCTOR_ID, text=f"⚠️ {who}: чату з ботом немає, не надіслано")
+            await context.bot.send_message(chat_id=who_pressed, text=f"⚠️ {who}: чату з ботом немає, не надіслано")
             return
         try:
             await context.bot.send_message(chat_id=chat_id, text=REVIEW_TEXT, disable_web_page_preview=True)
         except Exception as e:
-            await context.bot.send_message(chat_id=DOCTOR_ID, text=f"⚠️ {who}: не надіслано ({str(e)[:150]})")
+            await context.bot.send_message(chat_id=who_pressed, text=f"⚠️ {who}: не надіслано ({str(e)[:150]})")
             return
         remember = context.application.bot_data.get("add_history")
         if remember:
@@ -359,7 +411,7 @@ async def on_button(update, context):
 
     mark, state = (REFUSED, "refused") if action == "no" else (ASKED, "asked")
     set_state(pid, state)
-    done = {"send": "прохання надіслано", "done": "позначив, що Ви попросили", "no": "більше не проситиму"}[action]
+    done = {"send": "прохання надіслано", "done": "позначено, що попросили", "no": "більше не проситиму"}[action]
     try:
         await add_review_mark(card, mark)
     except Exception as e:
@@ -368,34 +420,47 @@ async def on_button(update, context):
     await query.edit_message_text(f"{'✋' if action == 'no' else '✅'} {who}: {done}")
 
 
-# ── /vidguk для лікаря ───────────────────────────────────────────────────
+# ── /vidguk для лікаря й асистента ───────────────────────────────────────────────────
 
 async def on_vidguk(update, context):
-    """Огляд без жодних надсилань пацієнтам + зразок повідомлення самому лікарю."""
-    if update.effective_chat.id != DOCTOR_ID:
+    """Огляд без жодних надсилань пацієнтам + зразок повідомлення тому, хто спитав."""
+    me = update.effective_chat.id
+    if me != DOCTOR_ID and not is_assistant(me):
+        return
+    if me == DOCTOR_ID and (context.args or [""])[0] == "sobi":
+        set_assistant(None)
+        await context.bot.send_message(chat_id=me, text="Картки знову приходитимуть Вам.")
         return
     today = datetime.now(KYIV_TZ).date()
     try:
         due, fix, soon = sort_cards(await fetch_cards(), today)
     except Exception as e:
-        await context.bot.send_message(chat_id=DOCTOR_ID, text=error_text(e))
+        await context.bot.send_message(chat_id=me, text=error_text(e))
         return
     due = [c for c in due if get_state(c["id"])[0] not in ("asked", "refused")]
     lines = [f"⭐ Можна просити зараз: {len(due)}"] + [f"• {label(c)}" for c in due[:20]]
     lines += [f"\n📅 Термін настане за 14 днів: {len(soon)}"]
     lines += [f"• {label(c)}: {c['op'] + timedelta(days=ASK_AFTER_DAYS):%d.%m}" for c in soon[:20]]
+    if me == DOCTOR_ID:
+        lines.insert(0, "👤 Картки отримує " + ("асистент\n" if assistant_id() else "лікар, асистента ще не підключено\n"))
     if fix:
         lines += ["", fix_text(fix)]
-    await context.bot.send_message(chat_id=DOCTOR_ID, text="\n".join(lines)[:4000])
-    await context.bot.send_message(chat_id=DOCTOR_ID, text="👇 Так виглядає повідомлення для пацієнта:")
-    await context.bot.send_message(chat_id=DOCTOR_ID, text=REVIEW_TEXT, disable_web_page_preview=True)
+    await context.bot.send_message(chat_id=me, text="\n".join(lines)[:4000])
+    await context.bot.send_message(chat_id=me, text="👇 Так виглядає повідомлення для пацієнта:")
+    await context.bot.send_message(chat_id=me, text=text_for(recipient()), disable_web_page_preview=True)
 
 
 # ── QR-код при виписці ───────────────────────────────────────────────────
 
 async def on_start(update, context):
     """t.me/<бот>?start=pislya: пацієнт сам відкриває чат і ділиться номером."""
-    if update.effective_chat.type != "private" or (context.args or [""])[0] != START_PAYLOAD:
+    if update.effective_chat.type != "private":
+        return
+    payload = (context.args or [""])[0]
+    if payload == ASSISTANT_PAYLOAD:
+        await ask_doctor_about_assistant(update, context)
+        return
+    if payload != START_PAYLOAD:
         return
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
@@ -406,9 +471,59 @@ async def on_start(update, context):
                                          resize_keyboard=True, one_time_keyboard=True))
 
 
+async def ask_doctor_about_assistant(update, context):
+    """Посилання може відкрити будь-хто, тому асистента підтверджує лікар."""
+    user = update.effective_user
+    if user.id == DOCTOR_ID:
+        await context.bot.send_message(chat_id=DOCTOR_ID, text="Це посилання для асистента: перешліть його йому.")
+        return
+    if is_assistant(user.id):
+        await context.bot.send_message(chat_id=user.id, text="Ви вже підключені. Список на зараз: /vidguk")
+        return
+    name = " ".join(filter(None, [user.first_name, user.last_name]))
+    if user.id == APPROVED_ASSISTANT_ID:
+        set_assistant(user.id)
+        await context.bot.send_message(chat_id=user.id, text=ASSISTANT_GUIDE)
+        await context.bot.send_message(chat_id=DOCTOR_ID,
+                                       text=f"✅ Асистента підключено: {name}. Картки й нагадування приходитимуть йому, "
+                                            "а про скарги бот напише Вам. Повернути собі: /vidguk sobi")
+        return
+    nick = f" (@{user.username})" if user.username else ""
+    await context.bot.send_message(
+        chat_id=DOCTOR_ID,
+        text=f"👤 {name}{nick} просить доступ асистента. Бачитиме імена й телефони пацієнтів, яких треба попросити про відгук. Це Ваш асистент?",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Так, підключити", callback_data=f"rva:yes:{user.id}")],
+                                           [InlineKeyboardButton("Ні", callback_data=f"rva:no:{user.id}")]]))
+    await context.bot.send_message(chat_id=user.id, text="Дякую! Чекаємо, поки лікар підтвердить доступ.")
+
+
+async def on_assistant_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if query.from_user.id != DOCTOR_ID:
+        return
+    _, action, uid = query.data.split(":")
+    if action != "yes":
+        await query.edit_message_text("Доступ не надано.")
+        return
+    set_assistant(int(uid))
+    await query.edit_message_text("✅ Асистента підключено. Картки й нагадування приходитимуть йому, а про скарги бот напише Вам. "
+                                  "Повернути собі: /vidguk sobi")
+    await context.bot.send_message(chat_id=int(uid), text=ASSISTANT_GUIDE)
+
+
+ASSISTANT_GUIDE = (
+    "✅ Вас підключено. У будні о 10:00 сюди приходитимуть картки пацієнтів.\n\n"
+    "📞 Нагадування: подзвоніть і спитайте, як почувається. Є скарга — натисніть «Є скарга», лікар дізнається одразу.\n\n"
+    "⭐ Прохання про відгук: надішліть пацієнту готовий текст і натисніть «Я надіслав».\n\n"
+    "Просимо всіх, не лише задоволених, і нічого не пропонуємо за відгук: такі правила Google.\n\n"
+    "Побачили новий відгук? Поставте «⭐ Google Maps» у картці пацієнта в Notion. Список на зараз: /vidguk"
+)
+
+
 async def on_contact(update, context):
     message = update.message
-    if not message or message.chat.type != "private" or message.chat.id == DOCTOR_ID:
+    if not message or message.chat.type != "private" or message.chat.id in (DOCTOR_ID, assistant_id()):
         return
     contact = message.contact
     if contact.user_id != message.from_user.id:       # чужий контакт не прив'язуємо
@@ -417,6 +532,6 @@ async def on_contact(update, context):
     await context.bot.send_message(chat_id=message.chat.id, text="Дякуємо, записали. Якщо буде питання, пишіть сюди.",
                                    reply_markup=ReplyKeyboardRemove())
     name = " ".join(filter(None, [contact.first_name, contact.last_name]))
-    await context.bot.send_message(
-        chat_id=DOCTOR_ID,
-        text=f"📱 {name}, +{contact.phone_number.lstrip('+')}: відкрив чат із ботом. Перевірте, що цей номер є в картці в Notion.")
+    await deliver(
+        context.bot,
+        f"📱 {name}, +{contact.phone_number.lstrip('+')}: відкрив чат із ботом. Перевірте, що цей номер є в картці в Notion.")

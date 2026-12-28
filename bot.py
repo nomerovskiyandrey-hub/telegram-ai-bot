@@ -763,6 +763,8 @@ def is_bot_chat(message, bot_id) -> bool:
         return True
     if getattr(message, "via_bot", None):
         return True
+    if reviews.is_assistant(chat.id):      # асистент не пацієнт: бот не відповідає йому і не створює лід
+        return True
     uname = (getattr(chat, "username", None) or "").lower()
     if uname.endswith("bot"):
         return True
@@ -903,6 +905,7 @@ def main():
     app.add_handler(CommandHandler("start", reviews.on_start))
     app.add_handler(MessageHandler(filters.CONTACT, reviews.on_contact))
     app.add_handler(CallbackQueryHandler(reviews.on_button, pattern=r"^rv:"))
+    app.add_handler(CallbackQueryHandler(reviews.on_assistant_button, pattern=r"^rva:"))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.run_polling(allowed_updates=["message", "business_message", "callback_query"])
 
