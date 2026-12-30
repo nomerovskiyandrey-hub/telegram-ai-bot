@@ -12,6 +12,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 import booking
+import contacts
 import reviews
 import voice_notes
 
@@ -507,6 +508,13 @@ def mark_doctor_active(chat_id):
     if p and p.get("task"):
         p["task"].cancel()
 
+def drop_pending(chat_id):
+    """Скасовує заплановану відповідь і підсумок: чат виявився не пацієнтським."""
+    p = pending.pop(chat_id, None)
+    if p and p.get("task"):
+        p["task"].cancel()
+    voice_notes.drop(chat_id)
+
 def is_doctor_active(chat_id):
     return _now() - doctor_active.get(chat_id, 0) < DOCTOR_PAUSE_SEC
 
@@ -619,6 +627,11 @@ async def queue_patient_text(context, message, text: str, voice: bool = False):
     name = patient.get("name") or "Пацієнт"
     contact = await get_contact_info(message)
 
+    # Сім'я, друзі, робота: не відповідаємо, не зберігаємо, у воронку не додаємо
+    if await contacts.resolve(context.bot, message, text, contact) in (contacts.PERSONAL, contacts.WORK):
+        drop_pending(chat_id)
+        return
+
     if is_arrival(text):
         p = pending.pop(chat_id, None)
         if p and p.get("task"):
@@ -635,7 +648,8 @@ async def queue_patient_text(context, message, text: str, voice: bool = False):
 
     if is_doctor_active(chat_id):
         add_history(chat_id, "user", text)
-        voice_notes.add_line(context.bot, chat_id, "Пацієнт", text, voice, contact)
+        if contacts.is_patient(chat_id):
+            voice_notes.add_line(context.bot, chat_id, "Пацієнт", text, voice, contact)
         await notify_doctor(context.bot, chat_id, business_id,
                             f"💬 {name} ({contact}):\n{text}\n\n🤫 Бот мовчить — ти зараз ведеш цей чат. ↩️ Реплай = відповідь пацієнту")
         return
@@ -723,8 +737,8 @@ async def process_patient_message(update, context: ContextTypes.DEFAULT_TYPE, me
         except Exception as e:
             print(f"patient memory failed for {chat_id}: {e}")
 
-    # Notion: новий лід — створюємо; далі — оновлюємо нотатки картки
-    if NOTION_TOKEN:
+    # Notion: тільки пацієнти. Новий лід — створюємо; далі — оновлюємо нотатки картки
+    if NOTION_TOKEN and contacts.is_patient(chat_id):
         if not patient.get("notion_page"):
             patient["notion_page"] = await notion_create_lead(patient.get("name"), contact, text)
         elif memory_updated and patient.get("long_memory"):
@@ -794,8 +808,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if is_owner_in_patient_chat(message):
         mark_doctor_active(message.chat.id)
+        if contacts.is_private(message.chat.id):
+            return
         add_history(message.chat.id, "assistant", message.text)
-        voice_notes.add_line(context.bot, message.chat.id, "Лікар", message.text)
+        if contacts.is_patient(message.chat.id):
+            voice_notes.add_line(context.bot, message.chat.id, "Лікар", message.text)
         return
 
     if message.chat.id == DOCTOR_ID:
@@ -815,10 +832,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if is_owner_in_patient_chat(message):
         mark_doctor_active(chat_id)
-        if message.voice and not is_blacklisted(chat_id):
+        if message.voice and contacts.is_patient(chat_id) and not is_blacklisted(chat_id):
             await handle_owner_voice(context, chat_id, message.voice)
         return
-    if chat_id != DOCTOR_ID and is_blacklisted(chat_id):
+    if chat_id != DOCTOR_ID and (is_blacklisted(chat_id) or contacts.is_confirmed_private(chat_id)):
         return
     # Аудіофайл від лікаря — запис дзвінка: тільки підсумок, пацієнту нічого не йде
     if chat_id == DOCTOR_ID and message.audio:
@@ -871,8 +888,15 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat_id == DOCTOR_ID and voice_notes.is_audio_document(message.document):
         voice_notes.spawn(voice_notes.handle_recording(context.bot, message, message.document))
         return
-    if is_blacklisted(chat_id) or chat_id == DOCTOR_ID:
+    if is_blacklisted(chat_id) or chat_id == DOCTOR_ID or contacts.is_confirmed_private(chat_id):
         return
+    # Здогад «особисте/робота» ще не підтверджено: підпис до фото може показати, що це пацієнт
+    if contacts.is_private(chat_id):
+        kind = contacts.kind_of(chat_id)
+        if message.caption:
+            kind = await contacts.resolve(context.bot, message, message.caption, await get_contact_info(message))
+        if kind in (contacts.PERSONAL, contacts.WORK):
+            return
 
     business_id = getattr(message, "business_connection_id", None)
     patient = get_patient(chat_id)
@@ -947,6 +971,11 @@ def main():
     app.bot_data.update(get_patient=get_patient, save_relay=save_relay, is_blacklisted=is_blacklisted)
     app.add_handler(CallbackQueryHandler(booking.on_button, pattern=r"^bk:"))
     app.add_handler(CallbackQueryHandler(booking.on_doctor_button, pattern=r"^bka:"))
+    # Хто пише: пацієнт, сім'я чи робота (contacts.py)
+    contacts.setup(db_path=DB_PATH, doctor_id=DOCTOR_ID, model=MODEL_FAST, claude_create=claude_create,
+                   claude_text=claude_text, get_patient=get_patient, on_private=drop_pending)
+    app.add_handler(CommandHandler("kto", contacts.on_command))
+    app.add_handler(CallbackQueryHandler(contacts.on_button, pattern=r"^ct:"))
     # Підсумки голосових і дзвінків (voice_notes.py)
     voice_notes.setup(db_path=DB_PATH, doctor_id=DOCTOR_ID, model=MODEL_MAIN, claude_create=claude_create,
                       claude_text=claude_text, transcribe=transcribe_voice, get_patient=get_patient,

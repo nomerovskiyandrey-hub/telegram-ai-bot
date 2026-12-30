@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+import contacts
+
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 SUMMARY_DELAY_SEC = 600
 MAX_FILE_BYTES = 20 * 1024 * 1024      # ліміт Telegram Bot API на завантаження
@@ -82,6 +84,12 @@ def add_line(bot, chat_id, who, text, voice=False, contact=""):
     dlg["task"] = spawn(_flush(bot, chat_id))
 
 
+def drop(chat_id):
+    dlg = dialogs.pop(chat_id, None)
+    if dlg and dlg["task"]:
+        dlg["task"].cancel()
+
+
 async def _flush(bot, chat_id):
     await asyncio.sleep(SUMMARY_DELAY_SEC)
     dlg = dialogs.pop(chat_id, None)
@@ -111,9 +119,13 @@ async def _send_draft(bot, chat_id, contact, summary, title):
 
 
 async def _recent_patients(bot, limit=6):
-    rows, _, _ = _db("SELECT chat_id FROM relay GROUP BY chat_id ORDER BY MAX(doctor_msg_id) DESC LIMIT ?", (limit,))
+    rows, _, _ = _db("SELECT chat_id FROM relay GROUP BY chat_id ORDER BY MAX(doctor_msg_id) DESC LIMIT 30")
     out = []
     for (cid,) in rows:
+        if len(out) == limit:
+            break
+        if contacts.is_private(cid):
+            continue
         name = d["get_patient"](cid).get("name")
         if not name:
             try:
@@ -195,6 +207,7 @@ async def on_button(update, context):
         await context.bot.send_message(chat_id=d["doctor_id"], text=f"⚠️ Не збережено, натисни ще раз: {e}")
         return
     _db("DELETE FROM voice_drafts WHERE id=?", (draft_id,))
+    contacts.set_kind(chat_id, contacts.PATIENT, confirmed=True)     # лікар сам зберіг розмову в картку
     who = d["get_patient"](chat_id).get("name") or contact or "пацієнт"
     mark = f"✅ У картці: {who}" if in_notion else f"⚠️ {who}: збережено тільки в пам'яті бота, у Notion не записалось"
     await query.edit_message_text(f"{base[:3800]}\n\n{mark}")
