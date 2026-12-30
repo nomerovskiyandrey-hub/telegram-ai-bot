@@ -13,6 +13,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 
 import booking
 import reviews
+import voice_notes
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
@@ -372,11 +373,11 @@ async def transcribe_voice(file_bytes: bytes, filename: str = "voice.ogg") -> st
         url, key, model = "https://api.openai.com/v1/audio/transcriptions", OPENAI_API_KEY, "whisper-1"
     else:
         raise RuntimeError("не задано GROQ_API_KEY у Variables на Railway")
-    async with httpx.AsyncClient(timeout=60) as client:
+    async with httpx.AsyncClient(timeout=180) as client:
         r = await client.post(
             url,
             headers={"Authorization": f"Bearer {key}"},
-            files={"file": (filename, file_bytes, "audio/ogg")},
+            files={"file": (filename, file_bytes)},
             data={"model": model, "response_format": "text"},
         )
         r.raise_for_status()
@@ -432,10 +433,10 @@ async def notion_create_lead(name: str, contact: str, first_text: str) -> str:
         print(f"notion_create_lead failed: {e}")
         return ""
 
-async def notion_update_lead(page_id: str, name: str, notes: str):
+async def notion_update_lead(page_id: str, name: str, notes: str) -> bool:
     """Оновлює ім'я і нотатки ліда (картка пацієнта від Claude) — без дублювання."""
     if not (NOTION_TOKEN and page_id):
-        return
+        return False
     props = {"Нотатки": _rt(notes)}
     if name:
         props["Лід"] = {"title": [{"type": "text", "text": {"content": name[:200]}}]}
@@ -444,8 +445,10 @@ async def notion_update_lead(page_id: str, name: str, notes: str):
             r = await client.patch(f"https://api.notion.com/v1/pages/{page_id}", headers=NOTION_HEADERS(),
                                    json={"properties": props})
             r.raise_for_status()
+        return True
     except Exception as e:
         print(f"notion_update_lead failed: {e}")
+        return False
 
 # ─────────────────────────────────────────────
 # 📊 ЗВІТИ
@@ -491,6 +494,7 @@ DEBOUNCE_SEC = 8              # збираємо кілька повідомле
 doctor_active = {}            # chat_id -> timestamp останньої відповіді лікаря
 photo_ack = {}                # chat_id -> timestamp останнього підтвердження фото
 seen_media_groups = set()
+owner_voice_warned = 0        # коли востаннє попереджали про збій розпізнавання
 record_offer = {}             # chat_id -> коли востаннє показали кнопку запису
 pending = {}                  # chat_id -> {"texts": [...], "message": msg, "task": task}
 
@@ -599,7 +603,7 @@ def arrival_reply(text):
 # 🏥 ОБРОБКА ПОВІДОМЛЕНЬ ПАЦІЄНТІВ
 # ─────────────────────────────────────────────
 
-async def queue_patient_text(context, message, text: str):
+async def queue_patient_text(context, message, text: str, voice: bool = False):
     """Фільтри + склеювання кількох повідомлень поспіль в одну відповідь."""
     chat_id = message.chat.id
     if is_blacklisted(chat_id) or is_only_emoji(text):
@@ -631,6 +635,7 @@ async def queue_patient_text(context, message, text: str):
 
     if is_doctor_active(chat_id):
         add_history(chat_id, "user", text)
+        voice_notes.add_line(context.bot, chat_id, "Пацієнт", text, voice, contact)
         await notify_doctor(context.bot, chat_id, business_id,
                             f"💬 {name} ({contact}):\n{text}\n\n🤫 Бот мовчить — ти зараз ведеш цей чат. ↩️ Реплай = відповідь пацієнту")
         return
@@ -705,7 +710,8 @@ async def process_patient_message(update, context: ContextTypes.DEFAULT_TYPE, me
                     "role": "user",
                     "content": (
                         "Попередня картка пацієнта:\n" + (patient.get("long_memory") or "—") +
-                        "\n\nОнови її з діалогу нижче. Тільки факти, які написав сам пацієнт: ім'я, вік, "
+                        "\n\nОнови її з діалогу нижче. Призначення лікаря, домовленості й позначки (перевірити) з попередньої картки "
+                        "збережи. Додавай тільки факти, які написав сам пацієнт: ім'я, вік, "
                         "скарги і як давно, діагнози, попереднє лікування, знімки/аналізи, що цікавить "
                         "(ціна, операція, запис), домовленості. Нічого не вигадуй. До 10 коротких рядків, без вступу.\n\n" +
                         json.dumps(patient["history"][-16:], ensure_ascii=False)
@@ -789,6 +795,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_owner_in_patient_chat(message):
         mark_doctor_active(message.chat.id)
         add_history(message.chat.id, "assistant", message.text)
+        voice_notes.add_line(context.bot, message.chat.id, "Лікар", message.text)
         return
 
     if message.chat.id == DOCTOR_ID:
@@ -808,8 +815,14 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if is_owner_in_patient_chat(message):
         mark_doctor_active(chat_id)
+        if message.voice and not is_blacklisted(chat_id):
+            await handle_owner_voice(context, chat_id, message.voice)
         return
     if chat_id != DOCTOR_ID and is_blacklisted(chat_id):
+        return
+    # Аудіофайл від лікаря — запис дзвінка: тільки підсумок, пацієнту нічого не йде
+    if chat_id == DOCTOR_ID and message.audio:
+        voice_notes.spawn(voice_notes.handle_recording(context.bot, message, message.audio))
         return
 
     try:
@@ -828,7 +841,23 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id=DOCTOR_ID, text=f"🎙️ {text}")
         await process_doctor_message(update, context, text)
     else:
-        await queue_patient_text(context, message, text)
+        await queue_patient_text(context, message, text, voice=True)
+
+async def handle_owner_voice(context, chat_id, voice):
+    """Голосове лікаря в чаті пацієнта: розпізнаємо для історії та підсумку, у чат нічого не пишемо."""
+    global owner_voice_warned
+    try:
+        file = await context.bot.get_file(voice.file_id)
+        text = await transcribe_voice(bytes(await file.download_as_bytearray()))
+    except Exception as e:
+        print(f"owner voice failed for {chat_id}: {e}")
+        if _now() - owner_voice_warned > 3600:      # не частіше разу на годину
+            owner_voice_warned = _now()
+            await context.bot.send_message(chat_id=DOCTOR_ID, text=f"⚠️ Не вдалось розпізнати твоє голосове пацієнту: {e}")
+        return
+    if text:
+        add_history(chat_id, "assistant", text)
+        voice_notes.add_line(context.bot, chat_id, "Лікар", text, voice=True)
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Фото і файли (PDF, знімки документом) від пацієнтів: одне підтвердження + пересилка лікарю."""
@@ -838,6 +867,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = message.chat.id
     if is_owner_in_patient_chat(message):
         mark_doctor_active(chat_id)
+        return
+    if chat_id == DOCTOR_ID and voice_notes.is_audio_document(message.document):
+        voice_notes.spawn(voice_notes.handle_recording(context.bot, message, message.document))
         return
     if is_blacklisted(chat_id) or chat_id == DOCTOR_ID:
         return
@@ -915,6 +947,12 @@ def main():
     app.bot_data.update(get_patient=get_patient, save_relay=save_relay, is_blacklisted=is_blacklisted)
     app.add_handler(CallbackQueryHandler(booking.on_button, pattern=r"^bk:"))
     app.add_handler(CallbackQueryHandler(booking.on_doctor_button, pattern=r"^bka:"))
+    # Підсумки голосових і дзвінків (voice_notes.py)
+    voice_notes.setup(db_path=DB_PATH, doctor_id=DOCTOR_ID, model=MODEL_MAIN, claude_create=claude_create,
+                      claude_text=claude_text, transcribe=transcribe_voice, get_patient=get_patient,
+                      save_patient=save_patient, get_relay=get_relay,
+                      notion_create=notion_create_lead, notion_update=notion_update_lead)
+    app.add_handler(CallbackQueryHandler(voice_notes.on_button, pattern=r"^vn:"))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.run_polling(allowed_updates=["message", "business_message", "callback_query"])
 
