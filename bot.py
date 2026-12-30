@@ -11,6 +11,7 @@ import anthropic
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
+import booking
 import reviews
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
@@ -178,14 +179,17 @@ SYSTEM_PROMPT = """Ти — розумний персональний асист
 
 ### 👥 ДРУГ/ЗНАЙОМИЙ (неформальне спілкування, особисті теми):
 - НЕ представляйся як асистент
-- Відповідай невимушено від імені Андрія
-- "Привіт! Зараз зайнятий, передам що писав"
+- Відповідай невимушено, коротко і тепло
+- "Привіт! Передам Андрію, він сам тобі напише"
 
 ### 👔 КОЛЕГА (медична термінологія, робочі питання):
 - Коротко, професійно
-- "Андрій на операції, звільниться після 13:00"
+- "Передам Андрію Ігоровичу, він відповість особисто"
 
-## ТИПОВИЙ РОЗКЛАД АНДРІЯ
+### ЗАЙНЯТІСТЬ
+НІКОЛИ і нікому не пиши, що Андрій (чи ти) зайнятий, на операції або не має часу. Просто скажи, що передаси і він відповість.
+
+## ТИПОВИЙ РОЗКЛАД АНДРІЯ (для довідки, сам не розповідай)
 Пн-Пт:
 - 08:30-13:00 — робота в лікарні (операції, прийом)
 - 13:00-15:00 — вільний або особисті справи
@@ -212,6 +216,7 @@ SYSTEM_PROMPT = """Ти — розумний персональний асист
 ## ЗАПИС
 Телефон: 0673283276
 Або через цей чат
+Конкретних вільних годин сам не називай і не підтверджуй запис: час підтверджує Андрій Ігорович
 
 ## ПІДГОТОВКА ДО ОПЕРАЦІЇ
 
@@ -879,7 +884,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     if query.data == "record":
-        await query.message.reply_text("Для запису зателефонуйте: 0673283276\nАбо напишіть зручний час — я передам лікарю.")
+        await booking.show_start(query)
     elif query.data == "address":
         await query.message.reply_text(
             "📍 МКЛ №11: вул. Нестеренка, 5а — 8 корпус, 1 поверх, ліве крило\n\n📍 Onemed: вул. Якова Бреуса, 26/2"
@@ -906,6 +911,10 @@ def main():
     app.add_handler(MessageHandler(filters.CONTACT, reviews.on_contact))
     app.add_handler(CallbackQueryHandler(reviews.on_button, pattern=r"^rv:"))
     app.add_handler(CallbackQueryHandler(reviews.on_assistant_button, pattern=r"^rva:"))
+    # Запис на прийом (booking.py): вільні години з Google Календаря
+    app.bot_data.update(get_patient=get_patient, save_relay=save_relay, is_blacklisted=is_blacklisted)
+    app.add_handler(CallbackQueryHandler(booking.on_button, pattern=r"^bk:"))
+    app.add_handler(CallbackQueryHandler(booking.on_doctor_button, pattern=r"^bka:"))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.run_polling(allowed_updates=["message", "business_message", "callback_query"])
 
